@@ -1,0 +1,10 @@
+**/.terraform/*
+.terraform*
+
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan.out
+
+__pycache__/
+.DS_Store

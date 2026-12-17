@@ -1,0 +1,183 @@
+# Replaces the Jenkins pipeline (Jenkinsfile) for plan / apply / drift.
+# The logic lives in .github/scripts/tfci.py; setup steps are in PLAN.md.
+name: Terraform RDS MySQL
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+  && format('{0} :: {1}', inputs.action, inputs.target)
+  || format('plan :: PR #{0}', github.event.pull_request.number) }}
+
+on:
+  # Manual run. The branch is picked with GitHub's own "Use workflow from" box.
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "plan, apply or drift. Apply works only from the master branch."
+        type: choice
+        options: ["plan", "apply", "drift"]
+        default: "plan"
+        required: true
+      target:
+        description: "Database folder, e.g. accounts/pocstagapps/virginia/poc-stag-mysql"
+        type: string
+        required: true
+      change_ticket:
+        description: "ServiceNow change number. Required for apply in prod."
+        type: string
+        required: false
+      tf_log_level:
+        description: "Terraform log level (TF_LOG)"
+        type: choice
+        options: ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+        default: "OFF"
+
+  # Automatic PLAN only (never apply):
+  #  - when a pull request to master is opened or updated
+  #  - when it is merged and its title contains the keyword (variable PLAN_ON_MERGE_KEYWORD)
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    branches: [master]
+    paths:
+      - "accounts/**"
+      - "base/**"
+
+permissions:
+  contents: read
+
+env:
+  # Pull request: plan the branch as it is. Merged pull request: plan master after the merge.
+  CHECKOUT_REF: >-
+    ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha
+    || github.event.pull_request.head.sha
+    || github.sha }}
+  TFCI_ACTION: ${{ inputs.action || 'plan' }}
+  TFCI_TARGET: ${{ inputs.target }}
+  TFCI_CHANGE_TICKET: ${{ inputs.change_ticket }}
+  TFCI_LOG_LEVEL: ${{ inputs.tf_log_level || 'OFF' }}
+  TFCI_PR_NUMBER: ${{ github.event.pull_request.number }}
+  TFCI_PR_MERGED: ${{ github.event.pull_request.merged }}
+  TFCI_COMMIT: >-
+    ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha
+    || github.event.pull_request.head.sha
+    || github.sha }}
+  # Where each Jenkins job keeps its state: poc/<Jenkins job name>. Must stay identical to
+  # Jenkins, or Terraform would see an empty state. A repository variable can override a value.
+  TFCI_STATE_PREFIX_NONPROD: ${{ vars.TF_STATE_PREFIX_NONPROD || 'poc/nonprod-rds-mysql' }}
+  TFCI_STATE_PREFIX_STAG: ${{ vars.TF_STATE_PREFIX_STAG || 'poc/stag-rds-mysql' }}
+  TFCI_STATE_PREFIX_PROD: ${{ vars.TF_STATE_PREFIX_PROD || 'poc/prod-rds-mysql' }}
+  # Same version as the Jenkins agent, so both systems can share the state while they run side by side.
+  TFCI_TF_VERSION: ${{ vars.TF_VERSION || '1.12.2' }}
+
+jobs:
+  targets:
+    name: Find what to run
+    # Pull requests from forks are ignored. A closed pull request only counts when it was
+    # merged and its title has the keyword (contains() ignores upper/lower case).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'closed' ||
+      (github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.title, vars.PLAN_ON_MERGE_KEYWORD || 'import'))))
+    runs-on: ${{ fromJSON(vars.RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # list the files a pull request changes
+      actions: read # check that the environment has an Approve step before an apply
+    outputs:
+      targets: ${{ steps.find.outputs.targets }}
+      count: ${{ steps.find.outputs.count }}
+      environment: ${{ steps.find.outputs.environment }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+      - id: find
+        name: Check the request and list the database folders
+        run: python3 .github/scripts/tfci.py targets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  # Runs for every action and every automatic run. One job per database folder.
+  plan:
+    name: Plan ${{ matrix.target }}
+    needs: targets
+    if: needs.targets.outputs.count != '0'
+    runs-on: ${{ fromJSON(vars.RUNNER_LABELS || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
+    permissions:
+      contents: read
+      pull-requests: write # post the plan on the pull request
+      id-token: write # AWS sign-in without stored keys (OIDC)
+    outputs:
+      # Only read by the apply job, and a manual run always has exactly one target.
+      exitcode: ${{ steps.plan.outputs.exitcode }}
+      plan_sha: ${{ steps.plan.outputs.plan_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          # Must stay false: the saved checkout login would override the token for the private modules.
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TFCI_TF_VERSION }}
+          terraform_wrapper: false # the wrapper hides the plan exit code
+      - name: AWS sign-in (skipped when the runner has its own AWS role)
+        if: vars.AWS_OIDC_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_ROLE_ARN }}
+          role-session-name: gha-tfci-poc-${{ github.run_id }}
+          aws-region: us-east-1
+      - id: plan
+        name: Terraform init, validate, plan
+        run: python3 .github/scripts/tfci.py plan
+        env:
+          TFCI_TARGET: ${{ matrix.target }}
+          GITHUB_TOKEN: ${{ github.token }}
+          TF_MODULES_TOKEN: ${{ secrets.TF_MODULES_TOKEN }}
+
+  # Never automatic: only a manual run with action apply, from master, when the plan has changes.
+  apply:
+    name: Apply ${{ inputs.target }}
+    needs: [targets, plan]
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.action == 'apply' &&
+      github.ref == 'refs/heads/master' &&
+      needs.plan.outputs.exitcode == '2'
+    # nonprod / stag / prod. The run waits here for the Approve click (the Jenkins "Apply Plan?"
+    # button), so the person can read the plan first. The person who started the run may approve.
+    environment: ${{ needs.targets.outputs.environment }}
+    runs-on: ${{ fromJSON(vars.RUNNER_LABELS || '["ubuntu-latest"]') }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TFCI_TF_VERSION }}
+          terraform_wrapper: false
+      - name: AWS sign-in (skipped when the runner has its own AWS role)
+        if: vars.AWS_OIDC_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_ROLE_ARN }}
+          role-session-name: gha-tfci-poc-${{ github.run_id }}
+          aws-region: us-east-1
+      - name: Plan again, check it is the approved plan, apply
+        run: python3 .github/scripts/tfci.py apply
+        env:
+          TFCI_EXPECTED_PLAN_SHA: ${{ needs.plan.outputs.plan_sha }}
+          TF_MODULES_TOKEN: ${{ secrets.TF_MODULES_TOKEN }}
