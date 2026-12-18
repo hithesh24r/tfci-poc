@@ -24,6 +24,31 @@ NONPROD = "accounts/pocnonprodapps/virginia/db-one"
 PROD = "accounts/pocprodapps/virginia/prod-test-db"
 CHANGES = "module.x will be imported\n\nPlan: 3 to import, 0 to add, 0 to change, 0 to destroy.\n"
 
+# Account name -> env, as written in the account list. Several names have no nonprod / stag /
+# prod in them, and one name says nonprod while the list says prod.
+ACCOUNT_ENVS = {
+    "pocstagapps": "stag",
+    "pocnonprodapps": "nonprod",
+    "pocprodapps": "prod",
+    "poccore": "prod",
+    "pocshareddev": "nonprod",
+    "pocdevtools": "dev",
+    "sampleuatacct": "uat",
+    "samplepreacct": "preprod",
+    "pocnonprodservo": "prod",
+    "sampleoddacct": "sandbox",
+}
+
+
+def account_list(envs):
+    """The account list in the layout of constants/aws/accounts.tf."""
+    blocks = "".join(
+        '    {} = {{\n      account_id = "111111111111"\n      company    = "abc"\n'
+        '      bu         = "xy"\n      env        = "{}"\n    }}\n'.format(name, env)
+        for name, env in envs.items()
+    )
+    return "locals {\n  accounts = {\n" + blocks + "  }\n}\n"
+
 
 class RepoCase(unittest.TestCase):
     """Gives every test a small copy of the repository layout and a clean environment."""
@@ -61,6 +86,7 @@ class RepoCase(unittest.TestCase):
             "GITHUB_REF": "refs/heads/master",
             "GITHUB_TOKEN": "gh-token",
             "TF_MODULES_TOKEN": "modules-token",
+            "TFCI_CONSTANTS_REPO": "example-org/example-constants",
             "TFCI_STATE_PREFIX_NONPROD": "poc/job-nonprod",
             "TFCI_STATE_PREFIX_STAG": "poc/folder/job-stag/",
             "TFCI_STATE_PREFIX_PROD": "poc/job-prod",
@@ -71,6 +97,17 @@ class RepoCase(unittest.TestCase):
         fake = mock.patch.object(tfci, "TERRAFORM", [sys.executable, os.path.join(HERE, "fake_terraform.py")])
         fake.start()
         self.addCleanup(fake.stop)
+        tfci._accounts_cache.clear()
+        self.addCleanup(tfci._accounts_cache.clear)
+        constants = mock.patch.object(tfci, "fetch_constants", return_value=account_list(ACCOUNT_ENVS))
+        self.fetch_constants = constants.start()
+        self.addCleanup(constants.stop)
+
+    def add_database(self, account, database="db-one"):
+        target = "accounts/{}/virginia/{}".format(account, database)
+        os.makedirs(target)
+        open(os.path.join(target, "terraform.tfvars"), "w").close()
+        return target
 
     def run_cmd(self, command, **env):
         """Runs one tfci command. Returns (exit code, everything it printed)."""
@@ -94,23 +131,135 @@ class RepoCase(unittest.TestCase):
         return values[name]
 
 
-class TargetRules(RepoCase):
-    def test_environment_follows_the_jenkins_rule_for_real_account_names(self):
+class AccountList(RepoCase):
+    def test_environment_comes_from_the_account_list_not_from_the_name(self):
         expected = {
             "pocnonprodapps": "nonprod",
-            "pocnonprodweb": "nonprod",
-            "abc-poc-nonprod-data": "nonprod",
-            "pocinfnonprodcorp": "nonprod",
-            "pocstagcrm": "stag",
-            "pocstagcontent": "stag",
+            "pocstagapps": "stag",
             "pocprodapps": "prod",
-            "pocprodsubscriptions": "prod",
+            "poccore": "prod",                 # no nonprod / stag / prod in the name
+            "pocshareddev": "nonprod",  # no nonprod / stag / prod in the name
+            "pocnonprodservo": "prod",  # the name says nonprod, the list says prod
         }
         for account, env in expected.items():
             self.assertEqual(tfci.env_of(account), env, account)
-        with self.assertRaises(tfci.Stop):
-            tfci.env_of("sandboxacct")
 
+    def test_dev_and_uat_count_as_nonprod_and_preprod_as_stag(self):
+        self.assertEqual(tfci.env_of("pocdevtools"), "nonprod")
+        self.assertEqual(tfci.env_of("sampleuatacct"), "nonprod")
+        self.assertEqual(tfci.env_of("samplepreacct"), "stag")
+
+    def test_account_missing_from_the_list_is_refused_and_says_so(self):
+        with self.assertRaises(tfci.AccountProblem) as caught:
+            tfci.env_of("notlisted")
+        self.assertIn("is not in the account list", str(caught.exception))
+        self.assertIn("example-org/example-constants", str(caught.exception))
+
+    def test_unknown_env_value_in_the_list_is_refused(self):
+        with self.assertRaises(tfci.AccountProblem) as caught:
+            tfci.env_of("sampleoddacct")
+        self.assertIn("sandbox", str(caught.exception))
+
+    def test_the_list_is_read_once_per_run(self):
+        for account in ("poccore", "pocprodapps", "poccore"):
+            tfci.env_of(account)
+        self.assertEqual(self.fetch_constants.call_count, 1)
+
+    def test_parser_reads_the_real_layout_and_ignores_comments(self):
+        text = account_list({"one": "prod", "two": "dev"}) + (
+            '# three = {\n#   env = "prod"\n# }\n'
+            '// four = { env = "prod" }\n'
+            '"five" = {\n  account_id = "1" // env = "prod"\n  env = "stag" # not prod\n}\n'
+        )
+        self.assertEqual(tfci.parse_accounts(text), {"one": "prod", "two": "dev", "five": "stag"})
+
+    def test_an_empty_or_changed_list_stops_the_run_and_does_not_blame_the_account(self):
+        self.fetch_constants.return_value = "locals {\n  something_else = true\n}\n"
+        code, printed = self.run_cmd("targets", TFCI_TARGET=STAG)
+        self.assertEqual(code, 1)
+        self.assertIn("not a problem with the account itself", printed)
+
+    def test_account_without_env_in_its_name_can_be_planned_and_gets_its_state_path(self):
+        target = self.add_database("poccore")
+        code, _ = self.run_cmd("targets", TFCI_ACTION="plan", TFCI_TARGET=target)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.output("environment"), "prod")
+        self.assertEqual(tfci.resolve(target)["state_key"], "poc/job-prod/poccore/virginia/db-one")
+        dev = self.add_database("pocdevtools")
+        self.assertEqual(
+            tfci.resolve(dev)["state_key"], "poc/job-nonprod/pocdevtools/virginia/db-one"
+        )
+
+    def test_manual_run_for_an_account_missing_from_the_list_fails_before_terraform(self):
+        target = self.add_database("notlisted")
+        for command in ("targets", "plan"):
+            code, printed = self.run_cmd(command, TFCI_TARGET=target)
+            self.assertEqual(code, 1, command)
+            self.assertIn("is not in the account list", printed)
+        self.assertEqual(self.calls(), [])
+
+    def test_account_the_list_calls_prod_needs_a_change_ticket_whatever_its_name_says(self):
+        target = self.add_database("pocnonprodservo")
+        answer = {"protection_rules": [{"type": "required_reviewers"}]}
+        with mock.patch.object(tfci, "github_api", return_value=answer):
+            code, printed = self.run_cmd("targets", TFCI_ACTION="apply", TFCI_TARGET=target)
+        self.assertEqual(code, 1)
+        self.assertIn("change ticket", printed)
+
+
+class ReadingTheAccountList(unittest.TestCase):
+    """fetch_constants itself, with GitHub replaced by a fake."""
+
+    def fetch(self, env, answer=None, error=None):
+        settings = {"TFCI_CONSTANTS_REPO": "example-org/example-constants"}
+        settings.update(env)
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.return_value = (answer or "").encode("utf-8")
+        with mock.patch.dict(os.environ, settings, clear=True), \
+                mock.patch("urllib.request.urlopen", return_value=reply, side_effect=error) as urlopen:
+            try:
+                return tfci.fetch_constants(), urlopen
+            except tfci.Stop as problem:
+                return problem, urlopen
+
+    def test_reads_the_file_from_the_constants_repository_with_the_modules_token(self):
+        text, urlopen = self.fetch({"TF_MODULES_TOKEN": "modules-token", "GITHUB_TOKEN": "gh-token"}, "the list")
+        self.assertEqual(text, "the list")
+        request = urlopen.call_args[0][0]
+        self.assertEqual(
+            request.full_url,
+            "https://api.github.com/repos/example-org/example-constants/contents/constants/aws/accounts.tf",
+        )
+        self.assertEqual(request.get_header("Authorization"), "Bearer modules-token")
+
+    def test_falls_back_to_the_workflow_token_when_there_is_no_modules_token(self):
+        _, urlopen = self.fetch({"TF_MODULES_TOKEN": " ", "GITHUB_TOKEN": "gh-token"}, "the list")
+        self.assertEqual(urlopen.call_args[0][0].get_header("Authorization"), "Bearer gh-token")
+
+    def test_a_token_problem_is_reported_as_such_and_not_as_an_account_problem(self):
+        for status in (401, 403, 404):
+            error = urllib.error.HTTPError("url", status, "no", {}, io.BytesIO())
+            self.addCleanup(error.close)
+            problem, _ = self.fetch({"TF_MODULES_TOKEN": "modules-token"}, error=error)
+            self.assertNotIsInstance(problem, tfci.AccountProblem)
+            self.assertIn("not a problem with the account itself", str(problem))
+            self.assertIn("TF_MODULES_TOKEN", str(problem))
+
+    def test_github_being_down_is_reported_as_such(self):
+        for error in (urllib.error.URLError("timed out"),
+                      urllib.error.HTTPError("url", 502, "bad gateway", {}, io.BytesIO())):
+            problem, _ = self.fetch({"TF_MODULES_TOKEN": "modules-token"}, error=error)
+            self.assertNotIsInstance(problem, tfci.AccountProblem)
+            self.assertIn("not a problem with the account itself", str(problem))
+            self.assertIn("Try again", str(problem))
+
+    def test_missing_repository_setting_is_reported(self):
+        problem, urlopen = self.fetch({"TFCI_CONSTANTS_REPO": ""})
+        self.assertIn("TFCI_CONSTANTS_REPO", str(problem))
+        urlopen.assert_not_called()
+
+
+class TargetRules(RepoCase):
     def test_target_is_accepted_in_the_forms_people_paste(self):
         want = ("pocstagapps", "virginia", "poc-stag-mysql")
         for text in (STAG, STAG + "/", "/" + STAG, "./" + STAG, STAG.replace("/", "\\"),
@@ -201,6 +350,38 @@ class PullRequestTargets(RepoCase):
         self.assertIn("/pulls/77/files", api.call_args[0][1])
         self.assertEqual(json.loads(self.output("targets")), sorted([STAG, NONPROD, PROD]))
         self.assertEqual(self.output("count"), "3")
+
+    def test_pull_request_for_an_account_missing_from_the_list_fails_and_says_why(self):
+        missing = self.add_database("notlisted")
+        pages = [[{"filename": STAG + "/main.tf"}, {"filename": missing + "/main.tf"}]]
+        with mock.patch.object(tfci, "github_api", side_effect=pages):
+            code, printed = self.run_cmd("targets", GITHUB_EVENT_NAME="pull_request", TFCI_PR_NUMBER="77")
+        self.assertEqual(code, 1)
+        self.assertIn("cannot be planned", printed)
+        self.assertIn("Account 'notlisted' is not in the account list", printed)
+        self.assertNotIn("not a problem with the account itself", printed)
+
+    def test_pull_request_fails_with_the_other_reason_when_the_list_cannot_be_read(self):
+        self.fetch_constants.side_effect = tfci.Stop(
+            "Could not check the account. This is not a problem with the account itself: token"
+        )
+        pages = [[{"filename": STAG + "/main.tf"}]]
+        with mock.patch.object(tfci, "github_api", side_effect=pages):
+            code, printed = self.run_cmd("targets", GITHUB_EVENT_NAME="pull_request", TFCI_PR_NUMBER="77")
+        self.assertEqual(code, 1)
+        self.assertIn("not a problem with the account itself", printed)
+        self.assertNotIn("is not in the account list", printed)
+
+    def test_deleted_folder_of_an_unlisted_account_does_not_fail_the_pull_request(self):
+        targets, notes = tfci.targets_from_files(["accounts/notlisted/virginia/gone/main.tf"])
+        self.assertEqual(targets, [])
+        self.assertEqual(len(notes), 1)
+
+    def test_nothing_in_the_helper_depends_on_a_merged_pull_request(self):
+        with open(tfci.__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertNotIn("TFCI_PR_MERGED", source)
+        self.assertNotIn("after merge", source)
 
 
 class ManualTargets(RepoCase):
@@ -333,7 +514,7 @@ class PlanCommand(RepoCase):
         self.assertEqual(call["GIT_CONFIG_COUNT"], "2")
         self.assertEqual(
             call["GIT_CONFIG_KEY_0"],
-            "url.https://x-access-token:modules-token@github.com/example-org/example-module-a.insteadOf",
+            "url.https://x-access-token:modules-token@github.com/example-org/example-module.insteadOf",
         )
         self.assertIsNone(call["GITHUB_TOKEN"])
 
@@ -347,7 +528,7 @@ class PlanCommand(RepoCase):
         def api(method, path, body=None):
             sent.append((method, path, body))
             if method == "GET":
-                return [{"id": 5, "body": "<!-- tfci:open:{} -->\nold".format(STAG)}] if len(sent) > 2 else []
+                return [{"id": 5, "body": "<!-- tfci:plan:{} -->\nold".format(STAG)}] if len(sent) > 2 else []
             return {}
 
         with mock.patch.object(tfci, "github_api", side_effect=api):

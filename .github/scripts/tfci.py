@@ -28,8 +28,15 @@ PLAN_FILE = "tfplan.out"
 APPLY_BRANCH = "refs/heads/master"
 ACTIONS = ("plan", "apply", "drift")
 LOG_LEVELS = ("OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE")
-MODULE_REPOS = ("example-module-a", "example-module-b")  # private repos Terraform downloads
+MODULE_REPOS = ("example-module", "example-constants")  # private repos Terraform downloads
 MODULE_ORG_URL = "github.com/example-org"
+CONSTANTS_PATH = "constants/aws/accounts.tf"  # the account list inside the constants repository
+# env values in the account list -> the three environments this workflow knows
+ENV_ALIASES = {
+    "nonprod": "nonprod", "dev": "nonprod", "uat": "nonprod",
+    "stag": "stag", "preprod": "stag",
+    "prod": "prod",
+}
 MAX_AUTO_PLANS = 10         # a pull request touching more folders than this is planned by hand
 COMMENT_LIMIT = 60000       # GitHub rejects comments above 65,536 characters
 SUMMARY_LIMIT = 500000      # GitHub rejects a step summary above 1 MiB
@@ -41,6 +48,10 @@ TERRAFORM = [os.environ.get("TERRAFORM_BINARY") or "terraform"]
 
 class Stop(Exception):
     """A problem the person running the workflow can act on. Ends the step in red."""
+
+
+class AccountProblem(Stop):
+    """The account itself is the problem: missing from the account list, or an unknown env."""
 
 
 # ---------------------------------------------------------------- GitHub output
@@ -83,21 +94,97 @@ def github_api(method, path, body=None):
     return json.loads(raw.decode("utf-8")) if raw else None
 
 
+# ---------------------------------------------------------------- account list
+
+_accounts_cache = {}
+
+
+def constants_repo():
+    repo = os.environ.get("TFCI_CONSTANTS_REPO", "").strip()
+    if not repo:
+        raise Stop(
+            "Could not check the account. This is not a problem with the account itself: the "
+            "setting TFCI_CONSTANTS_REPO (the repository that holds the account list) is empty."
+        )
+    return repo
+
+
+def fetch_constants():
+    """Text of the account list, from the default branch (the same one Terraform downloads)."""
+    repo = constants_repo()
+    not_the_account = (
+        "Could not check the account. This is not a problem with the account itself: the account "
+        "list {}/{} could not be read".format(repo, CONSTANTS_PATH)
+    )
+    base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    request = urllib.request.Request("{}/repos/{}/contents/{}".format(base, repo, CONSTANTS_PATH))
+    request.add_header("Accept", "application/vnd.github.raw+json")
+    request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    token = os.environ.get("TF_MODULES_TOKEN", "").strip() or os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        request.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403, 404):
+            raise Stop(
+                "{} (HTTP {}). The token in secret TF_MODULES_TOKEN is missing, has expired or may "
+                "not read that repository.".format(not_the_account, error.code)
+            )
+        raise Stop("{} (HTTP {}). Try again.".format(not_the_account, error.code))
+    except urllib.error.URLError as error:
+        raise Stop("{}: GitHub could not be reached ({}). Try again.".format(not_the_account, error.reason))
+
+
+def parse_accounts(text):
+    """The account list is Terraform code: name = { account_id = "..." env = "..." }."""
+    text = re.sub(r"(^|\s)(#|//).*$", "", text, flags=re.MULTILINE)
+    accounts = {}
+    for name, body in re.findall(r'"?([A-Za-z0-9_-]+)"?\s*=\s*\{([^{}]*)\}', text):
+        fields = dict(re.findall(r'(\w+)\s*=\s*"([^"]*)"', body))
+        if "env" in fields:
+            accounts[name] = fields["env"]
+    return accounts
+
+
+def load_accounts():
+    if "accounts" not in _accounts_cache:
+        accounts = parse_accounts(fetch_constants())
+        if not accounts:
+            raise Stop(
+                "Could not check the account. This is not a problem with the account itself: no "
+                "accounts were found in {}/{}. Its layout may have changed.".format(
+                    constants_repo(), CONSTANTS_PATH
+                )
+            )
+        _accounts_cache["accounts"] = accounts
+    return _accounts_cache["accounts"]
+
+
 # ---------------------------------------------------------------- targets
 
 def env_of(account):
-    """Same rule the Jenkins job uses to sort accounts into nonprod / stag / prod."""
-    lower = account.lower()
-    if "nonprod" in lower:
-        return "nonprod"
-    if "stag" in lower:
-        return "stag"
-    if "prod" in lower:
-        return "prod"
-    raise Stop(
-        "Cannot tell the environment of account '{}'. Its name must contain "
-        "nonprod, stag or prod.".format(account)
-    )
+    """The environment comes from the account list, not from the account name.
+
+    Terraform reads the same list, so an account that is missing there can never be planned.
+    """
+    accounts = load_accounts()
+    if account not in accounts:
+        raise AccountProblem(
+            "Account '{0}' is not in the account list {1}/{2}. Terraform cannot plan an account "
+            "that is missing there. The folder name under accounts/ must be exactly the account "
+            "name in that list. If the name is right, ask the owners of {1} to add the "
+            "account.".format(account, constants_repo(), CONSTANTS_PATH)
+        )
+    env = ENV_ALIASES.get(accounts[account].strip().lower())
+    if not env:
+        raise AccountProblem(
+            "Account '{}' has env '{}' in the account list {}/{}. This workflow only knows: "
+            "{}.".format(account, accounts[account], constants_repo(), CONSTANTS_PATH,
+                         ", ".join(sorted(ENV_ALIASES)))
+        )
+    return env
 
 
 def parse_target(text):
@@ -191,10 +278,10 @@ def targets_from_files(filenames):
         elif parts[0] == ACCOUNTS_DIR and len(parts) >= 5 and parts[1] != TEMPLATE_ACCOUNT:
             found.add("/".join(parts[:4]))
     targets = []
+    problems = []
     for target in sorted(found):
         try:
             account, region, database = parse_target(target)
-            env_of(account)
         except Stop as problem:
             notes.append("Skipped {}: {}".format(target, problem))
             continue
@@ -204,7 +291,15 @@ def targets_from_files(filenames):
         elif not os.path.isfile(os.path.join(folder, TFVARS)):
             notes.append("Skipped {}: it has no {}.".format(target, TFVARS))
         else:
+            try:
+                env_of(account)
+            except AccountProblem as problem:
+                problems.append("{}: {}".format(target, problem))
+                continue
             targets.append(target)
+    if problems:
+        # Red on purpose: such a folder can never be planned, and a skipped plan is easy to miss.
+        raise Stop("This pull request cannot be planned.\n" + "\n".join(problems))
     if base_changed:
         notes.append(
             "This pull request changes base/, which is copied into every database folder. "
@@ -444,7 +539,7 @@ def plan_result_line(code, text):
 
 
 def post_pr_comment(number, marker, body):
-    """Keep one comment per database folder and stage, updated on every new plan."""
+    """Keep one comment per database folder, updated on every new plan."""
     repo = os.environ["GITHUB_REPOSITORY"]
     body = marker + "\n" + body
     existing = None
@@ -476,15 +571,8 @@ def cmd_plan():
 
     number = os.environ.get("TFCI_PR_NUMBER", "").strip()
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and number:
-        merged = os.environ.get("TFCI_PR_MERGED", "").strip().lower() == "true"
-        heading = "Plan on master after merge" if merged else "Plan"
-        marker = "<!-- tfci:{}:{} -->".format("merged" if merged else "open", target["target"])
-        body = report(target, heading, result, text, COMMENT_LIMIT)
-        if merged and code == 2:
-            body += (
-                "\n\nTo apply: Actions > Terraform RDS MySQL > Run workflow > branch `master`, "
-                "action `apply`, target `{}`.".format(target["target"])
-            )
+        marker = "<!-- tfci:plan:{} -->".format(target["target"])
+        body = report(target, "Plan", result, text, COMMENT_LIMIT)
         try:
             post_pr_comment(number, marker, body)
         except (urllib.error.URLError, Stop) as problem:
