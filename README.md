@@ -9,8 +9,9 @@ Everything here is dummy content.
 
 | What | How |
 |---|---|
-| Plan | Open a pull request. The plan is posted as a comment. |
-| Plan after merge | Automatic when the pull request title contains `import`. |
+| Plan for review | Open a pull request. The plan is posted as a comment and refreshed on every push. |
 | Plan, apply or drift by hand | Actions > Terraform RDS MySQL > Run workflow, with the folder path as target. |
 
 Apply is never automatic. It runs only from `master`, shows the plan, and waits for the Approve button.
+Nothing runs when a pull request is merged.
+The account folder must be listed in the account list (a second repository); its `env` there decides nonprod, stag or prod.

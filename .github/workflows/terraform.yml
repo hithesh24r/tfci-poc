@@ -31,11 +31,10 @@ on:
         options: ["OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
         default: "OFF"
 
-  # Automatic PLAN only (never apply):
-  #  - when a pull request to master is opened or updated
-  #  - when it is merged and its title contains the keyword (variable PLAN_ON_MERGE_KEYWORD)
+  # Automatic PLAN only (never apply): when a pull request to master is opened or updated,
+  # so the reviewer has a plan to read. Nothing runs when the pull request is merged.
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
     branches: [master]
     paths:
       - "accounts/**"
@@ -45,21 +44,17 @@ permissions:
   contents: read
 
 env:
-  # Pull request: plan the branch as it is. Merged pull request: plan master after the merge.
-  CHECKOUT_REF: >-
-    ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha
-    || github.event.pull_request.head.sha
-    || github.sha }}
+  # Pull request: plan the branch as it is. Manual run: the chosen branch.
+  CHECKOUT_REF: ${{ github.event.pull_request.head.sha || github.sha }}
   TFCI_ACTION: ${{ inputs.action || 'plan' }}
   TFCI_TARGET: ${{ inputs.target }}
   TFCI_CHANGE_TICKET: ${{ inputs.change_ticket }}
   TFCI_LOG_LEVEL: ${{ inputs.tf_log_level || 'OFF' }}
   TFCI_PR_NUMBER: ${{ github.event.pull_request.number }}
-  TFCI_PR_MERGED: ${{ github.event.pull_request.merged }}
-  TFCI_COMMIT: >-
-    ${{ github.event.pull_request.merged == true && github.event.pull_request.merge_commit_sha
-    || github.event.pull_request.head.sha
-    || github.sha }}
+  TFCI_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  # The account list. An account must be in it, and its env there decides nonprod / stag / prod.
+  # Terraform downloads the same repository, so the same token (TF_MODULES_TOKEN) reads it.
+  TFCI_CONSTANTS_REPO: ${{ vars.CONSTANTS_REPO || 'example-org/example-constants' }}
   # Where each Jenkins job keeps its state: poc/<Jenkins job name>. Must stay identical to
   # Jenkins, or Terraform would see an empty state. A repository variable can override a value.
   TFCI_STATE_PREFIX_NONPROD: ${{ vars.TF_STATE_PREFIX_NONPROD || 'poc/nonprod-rds-mysql' }}
@@ -71,14 +66,10 @@ env:
 jobs:
   targets:
     name: Find what to run
-    # Pull requests from forks are ignored. A closed pull request only counts when it was
-    # merged and its title has the keyword (contains() ignores upper/lower case).
+    # Pull requests from forks are ignored.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.action != 'closed' ||
-      (github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.title, vars.PLAN_ON_MERGE_KEYWORD || 'import'))))
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ fromJSON(vars.RUNNER_LABELS || '["ubuntu-latest"]') }}
     timeout-minutes: 10
     permissions:
@@ -99,6 +90,7 @@ jobs:
         run: python3 .github/scripts/tfci.py targets
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TF_MODULES_TOKEN: ${{ secrets.TF_MODULES_TOKEN }} # reads the account list
 
   # Runs for every action and every automatic run. One job per database folder.
   plan:
@@ -180,4 +172,5 @@ jobs:
         run: python3 .github/scripts/tfci.py apply
         env:
           TFCI_EXPECTED_PLAN_SHA: ${{ needs.plan.outputs.plan_sha }}
+          GITHUB_TOKEN: ${{ github.token }}
           TF_MODULES_TOKEN: ${{ secrets.TF_MODULES_TOKEN }}
